@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TrainQ: virtual queue booking</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 26 26'%3E%3Crect width='26' height='26' rx='6' fill='%231f5fbf'/%3E%3Ccircle cx='7' cy='13' r='2' fill='%23fff'/%3E%3Ccircle cx='12' cy='13' r='2' fill='%23fff' opacity='.8'/%3E%3Ccircle cx='17' cy='13' r='2' fill='%23fff' opacity='.6'/%3E%3Crect x='20' y='6' width='2' height='14' fill='%23ffb81c'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600&family=Barlow+Condensed:wght@500;600;700&display=swap">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="#book" aria-label="TrainQ home"><svg width="26" height="26" viewBox="0 0 26 26" aria-hidden="true"><rect width="26" height="26" rx="6" fill="#1f5fbf"/><circle cx="7" cy="13" r="2" fill="#fff"/><circle cx="12" cy="13" r="2" fill="#fff" opacity=".8"/><circle cx="17" cy="13" r="2" fill="#fff" opacity=".6"/><rect x="20" y="6" width="2" height="14" fill="#ffb81c"/></svg>TrainQ</a>
+  <nav id="tabs" aria-label="Sections">
+    <a href="#book" data-tab="book">Book</a>
+    <a href="#live" data-tab="live">Live queue</a>
+    <a href="#race" data-tab="race">Why a queue</a>
+    <a href="#experiments" data-tab="experiments">Experiments</a>
+    <a href="#explain" data-tab="explain">Present</a>
+  </nav>
+  <span class="theme">Booking, sub-theme 1: virtual queue-based booking</span>
+</header>
+
+<main>
+<!-- ============================================================ BOOK -->
+<section id="book" class="tab">
+  <div class="book-hero">
+    <div class="book-copy">
+      <h1>When booking opens, everyone arrives in the same two seconds.</h1>
+      <p>Pick a real train from the timetable data. TrainQ sizes the crowd from that train's demand, opens the sale, and lets you stand in the queue with them.</p>
+    </div>
+    <form id="searchForm" class="search panel" autocomplete="off">
+      <label class="fld"><span>From</span><input id="from" placeholder="Station" value="NAGPUR" required><div class="suggest" id="sugFrom" role="listbox"></div></label>
+      <label class="fld"><span>To</span><input id="to" placeholder="Station" value="PUNE JN" required><div class="suggest" id="sugTo" role="listbox"></div></label>
+      <label class="fld small"><span>Date</span><input id="date" type="date" required></label>
+      <button class="btn primary" type="submit">Search trains</button>
+    </form>
+  </div>
+  <div id="searchMsg" class="muted" role="status"></div>
+  <div id="results" class="results"></div>
+  <h2 class="sec">Real trains, one tap</h2>
+  <p class="muted narrow">The longest routes in each train category of the dataset. The crowd size comes from the demand model (see Present), not from booking logs, because the dataset has timetables only.</p>
+  <div id="featured" class="featured"></div>
+</section>
+
+<!-- ============================================================ LIVE -->
+<section id="live" class="tab">
+  <div id="liveEmpty" class="empty panel">
+    <h2>No sale is running</h2>
+    <p>Choose a train under Book and join its queue, or start a demo sale on the longest Sleeper route in the data.</p>
+    <button class="btn primary" id="demoStart">Start a demo sale</button>
+  </div>
+  <div id="liveMain" hidden>
+    <div class="board" aria-live="off">
+      <div class="trainline"><b id="bTrain"></b><span id="bRoute"></span></div>
+      <div class="cells">
+        <div class="cell"><i>Waiting</i><b id="cWait">0</b></div>
+        <div class="cell"><i>At gateways</i><b id="cBusy">0</b></div>
+        <div class="cell"><i>Booked</i><b id="cBooked">0</b></div>
+        <div class="cell"><i>Told sold out</i><b id="cSold">0</b></div>
+        <div class="cell"><i>Sale clock</i><b id="cClock">0:00</b></div>
+      </div>
+      <div class="ctrl">
+        <div class="seg" id="speedSeg" role="group" aria-label="Playback speed">
+          <button data-s="1">1×</button><button data-s="5">5×</button><button data-s="20">20×</button><button data-s="60">60×</button>
+        </div>
+        <button class="btn ghost" id="pauseBtn">Pause</button>
+        <button class="btn ghost" id="endBtn">End sale</button>
+      </div>
+    </div>
+
+    <div class="live-grid">
+      <div class="panel concourse">
+        <div class="ph"><h2>The queue</h2><span class="muted" id="queueNote"></span></div>
+        <canvas id="crowd" aria-label="Animated queue of users in front of payment gateways"></canvas>
+        <div class="legend"><span><i class="dot wait"></i>waiting, holds no seat</span><span><i class="dot pay"></i>at a gateway, seat held</span><span><i class="dot ok"></i>paid, seat booked</span><span><i class="dot bad"></i>failed or sold out</span><span><i class="dot me"></i>you</span></div>
+      </div>
+
+      <aside class="panel me" id="me" aria-live="polite"></aside>
+
+      <div class="panel coach">
+        <div class="ph"><h2>Seat map</h2><div class="tabsmall" id="coachTabs" role="tablist"></div></div>
+        <div id="coachMap" class="coachmap"></div>
+        <div class="legend"><span><i class="sw free"></i>available</span><span><i class="sw held"></i>held while paying</span><span><i class="sw booked"></i>booked</span><span><i class="sw mine"></i>yours</span></div>
+      </div>
+
+      <div class="panel inv">
+        <div class="ph"><h2>Live checks</h2><span class="muted">computed from the database, not drawn</span></div>
+        <ul id="invList" class="invlist"></ul>
+        <div class="ph spark"><h3>Users waiting over time</h3></div>
+        <canvas id="spark" height="90"></canvas>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================ RACE -->
+<section id="race" class="tab">
+  <div class="race-head">
+    <div>
+      <h1>Same crowd, same payments. Only the rule for letting people in changes.</h1>
+      <p class="narrow">This is the main evidence. Each column runs the identical 300 arrivals and the identical payment outcomes through a different system. Watch the seat grids, then read the audit.</p>
+    </div>
+    <form id="raceForm" class="raceform panel">
+      <label>Users<input type="number" id="rUsers" value="300" min="10" max="700" step="10"></label>
+      <label>Seats<input type="number" id="rSeats" value="100" min="5" max="300" step="5"></label>
+      <label>Gateways<input type="number" id="rGw" value="5" min="1" max="30"></label>
+      <label>Payment (s)<input type="number" id="rPay" value="2" min="0.5" max="20" step="0.5"></label>
+      <label>Failure %<input type="number" id="rFail" value="10" min="0" max="90" step="5"></label>
+      <button class="btn primary" type="submit" id="raceGo">Run the race</button>
+    </form>
+  </div>
+  <div class="raceplay panel" id="racePlay" hidden>
+    <button class="btn ghost" id="rPlay">Pause</button>
+    <input type="range" id="rScrub" min="0" max="1000" value="0" aria-label="Race time">
+    <span id="rTime" class="tnum">0.0 s</span>
+    <div class="seg" id="rSpeed" role="group" aria-label="Replay speed"><button data-s="0.5">½×</button><button data-s="1">1×</button><button data-s="2">2×</button><button data-s="4">4×</button></div>
+  </div>
+  <div id="raceCols" class="racecols"></div>
+  <div id="raceVerdict" class="verdict" hidden></div>
+
+  <div class="panel proof">
+    <div class="ph"><h2>Is it only a simulation artefact? Run it for real.</h2></div>
+    <p class="narrow">This starts real threads that hit one SQLite file at the same instant. One version reads a free seat, pays, then writes. The other holds the seat in a single atomic step first. Same SQL as the simulator.</p>
+    <div class="proofrow">
+      <button class="btn" id="threadGo">Run 150 threads on 40 seats</button>
+      <div id="threadOut" class="threadout muted">Not run yet.</div>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================ EXPERIMENTS -->
+<section id="experiments" class="tab">
+  <div class="exp-head">
+    <h1>What the sweeps say about choosing the number of gateways</h1>
+    <p class="narrow">Every point averages paired runs: the three systems see the same arrivals and the same payment outcomes. Bars show 95% confidence intervals across seeds.</p>
+  </div>
+  <div class="panel sizing">
+    <div class="ph"><h2>Gateway sizing</h2><span class="muted">read from the gateway sweep, virtual-queue system</span></div>
+    <label class="slide">Target 95th-percentile wait<input type="range" id="tgt" min="10" max="250" value="60"><b id="tgtVal" class="tnum">60 s</b></label>
+    <p id="sizeAnswer" class="size-answer"></p>
+  </div>
+  <div class="exp-tools">
+    <div class="seg wide" id="sweepSeg" role="group" aria-label="Choose a sweep"></div>
+    <button class="btn ghost" id="liveSweep">Re-run this sweep live</button>
+  </div>
+  <p id="sweepRead" class="read"></p>
+  <div id="charts" class="charts"></div>
+
+  <h2 class="sec">Core comparison</h2>
+  <div id="coreTable" class="tablewrap"></div>
+  <h2 class="sec">Demand taken from real trains</h2>
+  <p class="muted narrow">Crowd size = seats × modelled demand per seat. Sleeper class, five gateways.</p>
+  <div id="trainTable" class="tablewrap"></div>
+  <h2 class="sec">Real threads on SQLite</h2>
+  <div id="threadTable" class="tablewrap"></div>
+  <h2 class="sec">Saved figures</h2>
+  <div id="figs" class="figs"></div>
+</section>
+
+<!-- ============================================================ EXPLAIN -->
+<section id="explain" class="tab">
+  <div class="exp-head">
+    <h1>How to present this</h1>
+    <p class="narrow">A ticket on screen proves nothing: any booking site can print one. The project is evidence about how the queue behaves under load. Lead with that.</p>
+  </div>
+  <div class="panel claim">
+    <h2>The claim</h2>
+    <p>Put the same crowd through three systems. Without a lock, seats are sold twice. With a lock but no queue, nothing is sold twice, but the gateways are flooded with rejections and seats sit locked behind people who give up. Only the virtual queue gives no duplicates, no rejections, strict first-come order and a sold-out train. Its price is waiting, and the sweeps show how many gateways buy that waiting down.</p>
+    <p class="invariants"><b>One seat, one owner.</b> <b>Confirmed only after payment.</b> <b>Never more than N payments at once.</b></p>
+  </div>
+  <h2 class="sec">Demo script</h2>
+  <ol class="script" id="script"></ol>
+  <h2 class="sec">Brief requirement to proof</h2>
+  <div id="reqTable" class="tablewrap"></div>
+  <h2 class="sec">Questions you will get</h2>
+  <div id="viva" class="viva"></div>
+  <h2 class="sec">Assumptions and limits</h2>
+  <ul class="plain" id="limits"></ul>
+</section>
+</main>
+
+<dialog id="setup">
+  <form method="dialog" id="setupForm">
+    <h2 id="sTitle">Join the sale</h2>
+    <p class="muted" id="sSub"></p>
+    <div class="grid2">
+      <label>Crowd size <small>people competing, including you</small><input type="number" id="sCrowd" min="2" max="1500"></label>
+      <label>Payment gateways<input type="number" id="sGw" min="1" max="50" value="5"></label>
+      <label>Your place in the crowd <small id="sRankNote"></small><input type="range" id="sRank" min="1" max="100"></label>
+      <label>Mean payment time (s)<input type="number" id="sPay" min="0.5" max="30" step="0.5" value="2"></label>
+      <label>Berth preference
+        <select id="sPref"><option value="">Any</option><option>LB</option><option>MB</option><option>UB</option><option>SL</option><option>SU</option></select>
+      </label>
+    </div>
+    <label class="check"><input type="checkbox" id="sFail"> Make my payment fail, to see the seat released to the next person</label>
+    <p class="muted" id="sEst"></p>
+    <div class="dlg-actions"><button class="btn ghost" value="cancel" id="sCancel">Cancel</button><button class="btn primary" value="go" id="sGo">Open the sale and join</button></div>
+  </form>
+</dialog>
+<div id="toast" class="toast" role="status" hidden></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

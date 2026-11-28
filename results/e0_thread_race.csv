@@ -1,0 +1,11 @@
+mode,users,seats,confirmed,distinct_seats,duplicates,double_booked_seats,seconds
+naive,200,50,200,48,152,45,9.7
+naive,200,50,200,49,151,42,12.02
+naive,200,50,200,50,150,44,7.88
+naive,200,50,200,49,151,46,9.52
+naive,200,50,200,50,150,46,10.42
+atomic,200,50,50,50,0,0,6.58
+atomic,200,50,50,50,0,0,8.1
+atomic,200,50,50,50,0,0,5.63
+atomic,200,50,50,50,0,0,7.55
+atomic,200,50,50,50,0,0,6.45

@@ -1,0 +1,635 @@
+\documentclass[manuscript,screen,review]{acmart}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{ragged2e}
+\usepackage{float}
+
+% Custom column types
+\newcolumntype{L}{>{\RaggedRight\arraybackslash}X}
+\newcolumntype{C}{>{\Centering\arraybackslash}X}
+
+% Share of the project done with AI assistance. Set it once here; it is printed
+% as white text at the end of the title and in the required paragraphs.
+\newcommand{\aipercent}{[X]\%}
+\newcommand{\aiwhite}{\textcolor{white}{AI used in this project: \aipercent}}
+
+\AtBeginDocument{%
+  \providecommand\BibTeX{{Bib\TeX}}}
+
+\begin{document}
+
+%% =================== TITLE & AUTHOR BLOCK =========================
+\title{TrainQ: A Virtual Queue for Consistent Train Ticket Booking Under Load \aiwhite}
+\subtitle{Project Report -- Booking Theme, Sub-theme 1: Virtual Queue-Based Booking}
+
+\author{G. Nikhilesh (12340850)}
+\affiliation{%
+  \institution{[Institution / Department]}
+  \city{[City]}
+  \country{[Country]}}
+\email{[Contact Email]}
+
+\author{D. Shanmukh (12340700)}
+\affiliation{%
+  \institution{[Institution / Department]}
+  \city{[City]}
+  \country{[Country]}}
+
+\author{S. S. V. Rahul (12341980)}
+\affiliation{%
+  \institution{[Institution / Department]}
+  \city{[City]}
+  \country{[Country]}}
+
+\author{K. L. S. Venkat (12341070)}
+\affiliation{%
+  \institution{[Institution / Department]}
+  \city{[City]}
+  \country{[Country]}}
+
+\renewcommand{\shortauthors}{Nikhilesh, Shanmukh, Rahul and Venkat}
+
+%% =================== ABSTRACT ======================================
+\begin{abstract}
+When ticket booking opens for a popular train, thousands of users arrive
+within seconds while only a few payment gateways are available. Without
+care, two users can pay for the same seat, or seats stay locked by users
+who never get to pay. TrainQ is a virtual queue-based booking system that
+addresses this: all users join one first-in, first-out (FIFO) queue, a
+fixed pool of $N$ payment gateways serves the queue, the next user moves
+to a gateway the moment one becomes free, and a seat is confirmed only
+after the payment succeeds. We built a discrete-event booking engine on
+SQLite, a FastAPI web application with a live queue view, and an
+experiment harness that runs the same arrival trace through three
+systems: the virtual queue, a no-queue system that locks a seat on
+arrival, and a no-queue system without any lock. Over ten paired runs
+with 300 users, 100 seats and 5 gateways, the virtual queue sold all 100
+seats with zero duplicate bookings, zero gateway rejections and strict
+arrival order. The lock-only system sold 88.4 seats after about 3,400
+rejected gateway attempts, and the no-lock system sold 15.1 duplicate
+bookings on average. A test with 200 real threads on one SQLite file
+reproduced the race (about 150 duplicates without a lock, none with an
+atomic hold). The cost of the queue is waiting time, which falls roughly
+as $1/N$ with the number of gateways.
+\end{abstract}
+
+\keywords{virtual queue, ticket booking, concurrency control, double booking, discrete-event simulation, SQLite, FastAPI}
+
+\maketitle
+
+%% =====================================================================
+\section{Introduction}
+\label{sec:intro}
+Railway reservation systems face extreme bursts of demand: when booking
+opens for a long-distance train, many more people try to book than there
+are berths, and almost all of them arrive in the same few seconds.
+Behind the booking page there is a small number of payment gateways,
+each able to process one payment at a time. If users are allowed to
+compete for seats and gateways directly, the system can either sell the
+same seat twice (when the seat is read as free, paid for, and only then
+written) or lock seats for users who are rejected by busy gateways and
+eventually give up.
+
+This project, TrainQ, studies one answer to that problem: a virtual
+queue. Every user joins a single FIFO queue. A fixed pool of $N$ payment
+gateways pulls the next user from the head of the queue as soon as a
+gateway is free. Only at that moment is a seat held for the user, and the
+seat is confirmed only after the payment succeeds; on failure or timeout
+it is released. The goal is to show, with measurements rather than a
+single demo ticket, that this design keeps bookings consistent under load
+and to quantify its cost (waiting time) against simpler designs.
+
+The rest of the report is organised as follows. Section~\ref{sec:requirements}
+states the requirements, Section~\ref{sec:architecture} the architecture,
+Section~\ref{sec:methodology} the simulation and experiment method, and
+Section~\ref{sec:implementation} the implementation. Section~\ref{sec:csd-themes}
+maps the work to course themes, Section~\ref{sec:results} presents the
+results, and Section~\ref{sec:discussion} discusses limitations.
+
+\subsection{Motivation}
+Common approaches either allow a check-then-write race, which leads to
+double booking and refunds, or protect the seat with a lock but still let
+every user hammer the gateways, which wastes gateway capacity on rejected
+attempts and holds seats for users who never pay. Neither approach gives
+first-come, first-served order. A virtual queue separates the two
+concerns: the queue controls \emph{who} may pay and in what order, and an
+atomic database operation controls \emph{which seat} is held. We wanted
+to verify this claim under realistic load, measure how many gateways are
+needed for a target waiting time, and build a demonstration that makes the
+behaviour visible.
+
+\subsection{Scope of the Project}
+\textbf{In scope:} a single-process booking engine with three booking
+modes; seat holding, confirmation and release on SQLite; simulated
+payment gateways with latency, failures and timeouts; a train catalogue
+built from a public Indian Railways timetable dataset; a web interface
+for searching trains, joining a live sale and comparing the three
+systems; parameter sweeps over gateways, payment time, failure rate,
+burst size and arrival rate; and a real-thread race test.
+
+\textbf{Out of scope:} real payment integration, user accounts and
+authentication, multi-server deployment, queue abandonment, and real
+booking logs (the dataset contains timetables only, so demand per seat is
+modelled). Coach counts per class are synthetic. These are listed as
+future work in Section~\ref{sec:discussion}.
+
+%% =====================================================================
+\section{Problem Statement and Requirements}
+\label{sec:requirements}
+Given a burst of $U$ users competing for $S < U$ seats on one train and
+$N$ payment gateways, design a booking process that (i) never assigns a
+seat to more than one user, (ii) confirms a seat only after a successful
+payment, (iii) never runs more than $N$ payments at once, and (iv) serves
+users in arrival order, while keeping waiting time acceptable.
+Table~\ref{tab:requirements} maps each requirement to its implementation.
+
+\begin{table}[htbp]
+  \caption{Functional requirements and their implementation}
+  \label{tab:requirements}
+  \small
+  \begin{tabularx}{\columnwidth}{@{}p{0.42\columnwidth}L@{}}
+    \toprule
+    \textbf{Requirement} & \textbf{Implementation / Evidence} \\
+    \midrule
+    One FIFO queue for all users & \texttt{Sim.\_dispatch} in \texttt{engine.py}; zero order inversions measured \\
+    Fixed pool of $N$ gateways; next user moves when one frees & Gateway list in \texttt{Sim}; each payment completion calls \texttt{\_dispatch}; test \texttt{test\_never\_more\_busy\_gateways\_than\_N} \\
+    Seat held only on reaching a gateway & Atomic hold in \texttt{SeatStore.hold}; test \texttt{test\_hold\_only\_at\_gateway} \\
+    Seat confirmed only after payment; released on failure & Owner-checked confirm and release SQL; test \texttt{test\_seat\_confirmed\_only\_after\_payment} \\
+    One seat, one owner & Conditional \texttt{UPDATE}s in \texttt{BEGIN IMMEDIATE}, \texttt{UNIQUE(inv, seat\_no)}, audit \\
+    No premature ``sold out'' & User waits while seats are still held; test \texttt{test\_queue\_no\_premature\_sold\_out} \\
+    Search real trains and join a sale & \texttt{catalog.py}, Book and Live queue tabs \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\subsection{Non-Functional Requirements}
+\begin{itemize}
+  \item \textbf{Consistency:} zero duplicate bookings and zero seats left
+    \texttt{HELD} at the end of any run, checked by an independent audit
+    on every run.
+  \item \textbf{Fairness:} strict arrival order at the gateways (order
+    inversion ratio of 0).
+  \item \textbf{Performance:} interactive API calls answered in under
+    50\,ms; a full three-mode comparison of 300 users in under 1\,s.
+  \item \textbf{Reproducibility:} every experiment is seeded, and all
+    modes replay the same trace, so results can be regenerated with one
+    command.
+  \item \textbf{Usability and compatibility:} runs in any modern browser,
+    works at phone width (390\,px) without horizontal scrolling.
+  \item \textbf{Maintainability:} a small Python code base (about 1,400
+    lines) with an automated test suite.
+\end{itemize}
+
+%% =====================================================================
+\section{System Architecture and High-Level Design}
+\label{sec:architecture}
+TrainQ is a single-process web application with five components
+(Figure~\ref{fig:architecture}). The \textbf{browser UI} sends HTTP/JSON
+requests to a \textbf{FastAPI server}, which validates input and owns one
+live sale session. The server drives the \textbf{booking engine}, a
+discrete-event simulator that implements the queue, the gateway pool and
+the three booking modes. The engine stores seats in a \textbf{SeatStore}
+backed by SQLite; all seat state changes go through a small set of
+guarded SQL statements. The \textbf{catalogue} loads the compressed
+timetable data once and answers station and route searches, and the
+\textbf{experiment} modules run paired sweeps and the real-thread race,
+reusing the same SQL statements as the engine.
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=\linewidth]{figures/architecture.png}
+  \caption{High-level system architecture.}
+  \label{fig:architecture}
+  \Description{Block diagram. The browser UI talks HTTP/JSON to the FastAPI
+    server. The server calls the booking engine, which holds, confirms and
+    releases seats in the SQLite SeatStore. The server also calls the
+    catalogue for train search and demand, and the experiment modules,
+    which use the same SQL as the engine.}
+\end{figure}
+
+\subsection{Technology Stack}
+\begin{itemize}
+  \item \textbf{Python 3} for the engine, experiments and server: fast to
+    write and has a built-in \texttt{sqlite3} module and \texttt{heapq}
+    for the event queue.
+  \item \textbf{FastAPI, Pydantic and Uvicorn} for the REST API: request
+    validation is declared on the models, which keeps the endpoints short.
+    Flask was considered but needs separate validation code.
+  \item \textbf{SQLite} as the seat store: it supports
+    \texttt{BEGIN IMMEDIATE} transactions and \texttt{UNIQUE} constraints,
+    needs no server, and can run in memory for fast experiments or on a
+    file for the real-thread test.
+  \item \textbf{HTML, CSS and plain JavaScript} for the frontend, with
+    charts drawn as inline SVG; no build step is needed.
+  \item \textbf{Matplotlib} for saved figures and \textbf{pytest} for tests.
+  \item \textbf{Git and GitHub} for version control.
+\end{itemize}
+
+%% =====================================================================
+\section{Methodology}
+\label{sec:methodology}
+We modelled the booking process as a discrete-event simulation so that
+the same arrival trace can be replayed exactly through different booking
+rules, and we backed the key claim with a real multi-threaded test on a
+database file. Time is simulated in seconds; the engine advances to a
+given time with \texttt{run(until)}, so the same code runs instantly in
+experiments and in step with the wall clock in the live demo. \aiwhite
+
+\subsection{Data Collection and Preparation}
+The train catalogue comes from a public Indian Railways timetable
+dataset in JSON form, with separate files for superfast (SF), express
+(EXP) and passenger (PASS) trains. \texttt{scripts/build\_data.py}
+extracts train number, name, type, running days and the route (station
+code, name, arrival, departure, distance, day), skips trains with fewer
+than two stops, derives a station code when it is missing, and writes a
+compact gzip file of 8,490 trains, 8,607 stations and 170,340 stops
+(1.8\,MB).
+
+The dataset has no booking counts, so demand is modelled. The number of
+people competing per seat is
+$\textit{ratio} = b_{\textit{type}} \cdot f_{\textit{dist}} \cdot f_{\textit{class}}$,
+with $b = 3.2, 2.4, 1.1$ for SF, EXP and PASS,
+$f_{\textit{dist}} = \min(1.6, \max(0.75, 0.75 + \textit{km}/1800))$, and
+$f_{\textit{class}} = 1.0, 0.85, 0.55$ for Sleeper, AC~3 tier and AC~2
+tier, capped at 1,500 users. Seat counts use 72, 64 and 48 berths per
+coach and a synthetic number of coaches per class.
+
+\subsection{Analysis / Processing Method}
+\textbf{Arrivals and payments.} A trace gives each user an arrival time
+(a burst within a 2\,s window, or Poisson arrivals at a given rate, or
+times replayed from a log) and a payment outcome drawn once per user:
+3\% time out after 8\,s, 10\% fail, the rest succeed, with duration
+uniform in $[0.5, 1.5]$ times the mean (2\,s). Because outcomes are drawn
+per user, all three modes see identical payments.
+
+\textbf{Three booking modes.}
+\begin{itemize}
+  \item \texttt{queue}: the user joins the FIFO queue. When a gateway is
+    free, the head of the queue gets an atomic seat hold and starts
+    paying. If no seat is free but some are still held by paying users,
+    the head keeps its place, because a failed payment may release a
+    seat. ``Sold out'' is declared only when no seat is free or held.
+  \item \texttt{direct\_hold}: no queue. A seat is locked atomically on
+    arrival; the user then tries the gateways and, if all are busy,
+    retries every 0.2--1.0\,s for up to 60\,s, then gives up and releases
+    the seat.
+  \item \texttt{naive}: no queue and no lock. At a gateway the user reads
+    the free seats, picks one, pays, and the booking is written without
+    any condition (a check-then-write race).
+\end{itemize}
+
+\textbf{Event loop.} Events (arrival, payment done, retry, sample) are
+kept in a binary heap ordered by time and sequence number, so each step
+costs $O(\log E)$ and ties are processed deterministically.
+
+\textbf{Metrics.} For each run we record valid tickets (distinct booked
+seats), duplicate bookings, gateway rejections, the share of users who
+reached a gateway with a seat, average and 95th-percentile wait, gateway
+utilisation, Jain's fairness index of waits, and the order inversion
+ratio (pairs served out of arrival order, counted with merge sort in
+$O(n \log n)$).
+
+\textbf{Experiments.} E1 compares the three modes on the base case (300
+users, 100 seats, 5 gateways). E2--E6 sweep the number of gateways (1--12),
+mean payment time (1--6\,s), failure rate (0--60\%), burst size
+(100--1,600 users) and Poisson arrival rate (1--12 users/s). E7 sets the
+crowd from 11 real trains, and E0 runs 200 real threads against 50 seats
+on an SQLite file. Each point averages 10 paired seeds (4 for E7) with
+95\% confidence intervals.
+
+\subsection{Integration and Validation}
+The engine, the real-thread test and the server share the same SQL
+constants, so the behaviour that is simulated is the behaviour that is
+tested on a real database. Correctness is checked in three ways. First,
+an independent audit runs after every simulation and in every live state
+update: it compares user records with the database and counts extra
+bookings, users with several seats and seat conservation. Second, the
+13 automated tests check each invariant, FIFO order, the database
+constraint and the real-thread race. Third, the web application was
+checked end to end: 48 API checks against the running server, and a
+browser test (Playwright driving Chrome) that clicks through every tab,
+records JavaScript errors and checks the layout at phone width. During
+this validation we found and fixed two defects in the queue mode: users
+were told ``sold out'' while seats were still held (so a released seat
+could go unsold), and users turned away as sold out were counted as
+having reached a gateway.
+
+%% =====================================================================
+\section{Implementation}
+\label{sec:implementation}
+
+\subsection{Backend and API Design}
+The backend is organised as plain Python modules: \texttt{engine.py}
+(SeatStore and simulator), \texttt{catalog.py} (search and demand),
+\texttt{layout.py} (coach and berth layout), \texttt{experiments.py}
+(sweeps), \texttt{race.py} (thread test) and \texttt{main.py} (FastAPI).
+Table~\ref{tab:interfaces} lists the endpoints. Requests are validated
+with Pydantic models with explicit bounds (for example, 1--50 gateways,
+failure rate 0--1, at most 1,000 users for a live sweep). Invalid input
+returns 422, an unknown train 404, and controlling a live sale that does
+not exist 409. A re-entrant lock serialises access to the shared live
+session. The application has no user accounts, so there is no
+authentication; it is a single-user demonstration. \aiwhite
+
+\begin{table}[htbp]
+  \caption{Interfaces and service endpoints}
+  \label{tab:interfaces}
+  \small
+  \begin{tabularx}{\columnwidth}{@{}p{0.38\columnwidth}L@{}}
+    \toprule
+    \textbf{Method / Interface} & \textbf{Purpose} \\
+    \midrule
+    GET \texttt{/api/stations} & Station autocomplete by name or code \\
+    GET \texttt{/api/search} & Direct trains between two stations, with seats and modelled demand per class \\
+    GET \texttt{/api/train/\{no\}}, \texttt{/api/featured} & Route of a train; sample trains for one-click demos \\
+    POST \texttt{/api/live/start} & Start a live sale for a train and class; the viewer joins at a chosen place in the crowd \\
+    GET \texttt{/api/live/state} & Advance the sale to the current time; queue, gateways, seat map, audit, viewer status \\
+    POST \texttt{/api/live/control}, \texttt{/reset} & Pause, change speed, end the sale \\
+    POST \texttt{/api/race} & Run one trace through all three modes; returns summaries and events for replay \\
+    POST \texttt{/api/race/threads} & Real-thread SQLite race, no lock vs.\ atomic hold \\
+    POST \texttt{/api/experiment} & Run a parameter sweep live \\
+    GET \texttt{/api/results}, \texttt{/api/meta} & Stored experiment results; configuration \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\subsection{Frontend and Visualization}
+The frontend is a single page with five tabs written in HTML, CSS and
+JavaScript. \emph{Book} searches the timetable and opens a sale.
+\emph{Live queue} animates the crowd, the $N$ gateways and the seat map,
+and follows the viewer's own booking from joining to the result
+(Figure~\ref{fig:ui}, left). \emph{Why a queue} replays the same crowd
+through the three systems side by side with per-system audits
+(Figure~\ref{fig:ui}, right) and runs the real-thread test.
+\emph{Experiments} draws the sweeps as SVG charts, answers ``how many
+gateways for a target 95th-percentile wait'', and can re-run a sweep live.
+\emph{Present} gives the claim and a demo script.
+
+\begin{figure}[h]
+  \centering
+  \begin{minipage}{0.49\linewidth}
+    \includegraphics[width=\linewidth]{figures/ui_live.png}
+  \end{minipage}\hfill
+  \begin{minipage}{0.49\linewidth}
+    \includegraphics[width=\linewidth]{figures/ui_race.png}
+  \end{minipage}
+  \caption{Left: a live sale of 859 users for 216 Sleeper berths with 5
+    gateways. Right: the same 300 users through the three systems.}
+  \label{fig:ui}
+  \Description{Left screenshot: the live queue tab with counters for
+    waiting users, busy gateways and booked seats, a dot for every user in
+    the queue, five gateway cards and the viewer's position. Right
+    screenshot: three columns of seat grids; the virtual queue and the
+    locked system pass the audit, the no-lock system shows red
+    double-booked seats and a failed audit.}
+\end{figure}
+
+\subsection{Database and Storage}
+Seats live in SQLite in a table
+\texttt{seats(inv, seat\_no, btype, status, user\_id)} with primary key
+\texttt{(inv, seat\_no)} and indexes on \texttt{(inv, status, seat\_no)} and
+\texttt{(inv, status, btype, seat\_no)} so that finding the first free
+seat (of a preferred berth type) is an index lookup. A seat moves
+\texttt{AVAILABLE} $\rightarrow$ \texttt{HELD} $\rightarrow$
+\texttt{BOOKED}, or back to \texttt{AVAILABLE} on failure. Holding is a
+conditional update
+(\texttt{... SET status='HELD', user\_id=? WHERE ... AND status='AVAILABLE'})
+inside \texttt{BEGIN IMMEDIATE}, so it succeeds for exactly one user;
+confirm and release also check the owner. A \texttt{bookings} table with
+\texttt{UNIQUE(inv, seat\_no)} is a second line of defence. Simulations
+use an in-memory database; the thread test uses a temporary file. The
+timetable is a read-only gzip JSON file loaded into memory at start-up,
+and experiment results are written to \texttt{results/} as CSV, PNG and
+one JSON file read by the frontend.
+
+%% =====================================================================
+\section{CSD Themes and Topics Applied in the Project}
+\label{sec:csd-themes}
+Table~\ref{tab:csd-themes} maps the course themes to the project. Themes
+that were not used (load balancing across servers, authentication and
+containerisation) are left out. \aiwhite
+
+\begin{table*}[t]
+  \caption{Mapping of relevant themes and topics to their use in the project}
+  \label{tab:csd-themes}
+  \footnotesize
+  \setlength{\tabcolsep}{5pt}
+  \renewcommand{\arraystretch}{1.25}
+
+  \begin{tabularx}{\textwidth}{@{}
+    p{0.17\textwidth}
+    p{0.27\textwidth}
+    X
+    @{}}
+    \toprule
+    \textbf{Theme / Topic} &
+    \textbf{Where Used in the Project} &
+    \textbf{Justification / Design Rationale} \\
+    \midrule
+
+    API Design &
+    REST endpoints in \texttt{main.py} &
+    Resource-style paths, JSON bodies, Pydantic validation with bounds, and distinct error codes (404, 409, 422). \\
+
+    Caching &
+    Catalogue indexes; stored \texttt{results.json} &
+    Timetable loaded once with station and route indexes, so search takes about 1--3\,ms; long experiments are precomputed and served as a file. Trade-off: results must be regenerated after code changes. \\
+
+    Database Indexing / Query Optimization &
+    Indexes on \texttt{seats} &
+    Composite indexes on \texttt{(inv, status, seat\_no)} and \texttt{(inv, status, btype, seat\_no)} make ``first free seat'' a single index lookup. \\
+
+    Concurrency / Asynchronous Processing &
+    \texttt{SeatStore.hold/confirm/release}; \texttt{race.py} &
+    \texttt{BEGIN IMMEDIATE} plus conditional updates make the hold atomic; validated with 200 real threads on one SQLite file. \\
+
+    Microservices vs. Monolith &
+    Single FastAPI process &
+    A monolith keeps the queue and seat store in one process, so the invariants are easy to enforce and test. Splitting would need a distributed queue and lock. \\
+
+    Design Patterns &
+    Discrete-event loop; strategy by mode; producer--consumer &
+    One engine, three modes chosen by a parameter, so comparisons use identical code paths. Gateways consume users produced by the queue. \\
+
+    Error Handling and Resilience &
+    Payment failure/timeout; transactions &
+    Failed or timed-out payments release the seat; each transaction rolls back on error; an audit detects any inconsistency. \\
+
+    Algorithms and Complexity &
+    Event heap; inversion count &
+    Heap-based event queue, $O(\log E)$ per event; merge-sort inversion count, $O(n\log n)$; FIFO deque, $O(1)$ enqueue and dequeue. \\
+
+    Testing Strategy &
+    pytest suite (13 tests); API and browser checks &
+    Unit tests for each invariant, a real-thread test, 48 API checks and a browser click-through of every tab. \\
+
+    Version Control / CI-CD &
+    Git, GitHub &
+    Source, results and report kept in one repository; no CI pipeline was set up. \\
+
+    \bottomrule
+  \end{tabularx}
+\end{table*}
+
+\textbf{Concurrency control.} The central decision was where to put the
+seat lock. Locking on arrival (\texttt{direct\_hold}) is safe but holds
+seats for users who may never pay; not locking (\texttt{naive}) sells
+seats twice. We hold the seat only when the user reaches a gateway, using
+a single conditional \texttt{UPDATE} in an immediate transaction. An
+application-level mutex was considered, but it would not protect against
+other processes writing to the database; the database condition does.
+
+\textbf{Queue as admission control.} Instead of rate-limiting retries, the
+queue admits exactly as many users as there are free gateways. This
+removes rejected attempts entirely and gives first-come, first-served
+order. The alternative, retry with back-off, was implemented as the
+baseline and produced thousands of rejections (Section~\ref{sec:results}).
+
+\textbf{Paired, seeded experiments.} All modes replay the same trace with
+the same payment outcomes, so differences between modes are caused only
+by the booking rule, and confidence intervals are narrow with 10 seeds.
+
+%% =====================================================================
+\section{Results and Evaluation}
+\label{sec:results}
+Table~\ref{tab:core} and Figure~\ref{fig:results} show the core
+comparison. The virtual queue meets all four requirements: every seat is
+sold, no seat is sold twice, no gateway attempt is rejected, and users
+are served in arrival order. The lock-only system is also consistent but
+wastes gateway capacity on 3,376 rejections and sells only 88.4 seats,
+because seats stay locked by users who give up. The no-lock system sells
+all seats but 15.1 of its bookings are duplicates (12.5 seats sold to two
+or more people), each needing a refund.
+
+\begin{table}[htbp]
+  \caption{Core comparison: 300 users, 100 seats, 5 gateways (mean of 10 paired seeds)}
+  \label{tab:core}
+  \small
+  \begin{tabularx}{\columnwidth}{@{}LCCC@{}}
+    \toprule
+    \textbf{Metric} & \textbf{Virtual queue} & \textbf{Lock, no queue} & \textbf{No lock} \\
+    \midrule
+    Valid tickets & 100.0 & 88.4 & 100.0 \\
+    Duplicate bookings & 0 & 0 & 15.1 \\
+    Gateway rejections & 0 & 3,376 & 21,006 \\
+    Reached a gateway & 38\% & 34\% & 44\% \\
+    Avg / p95 wait (s) & 22.8 / 44.6 & 20.1 / 40.3 & 26.2 / 51.3 \\
+    Order inversion ratio & 0.00 & 0.46 & 0.46 \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=\linewidth]{figures/e1_core_comparison.png}
+  \includegraphics[width=\linewidth]{figures/e2_gateways.png}
+  \caption{Top: core comparison of the three systems. Bottom: sweep over
+    the number of gateways (blue: virtual queue, orange: lock without
+    queue, red: no lock). Error bars are 95\% confidence intervals.}
+  \label{fig:results}
+  \Description{Top: bar charts of valid tickets, duplicate bookings,
+    gateway rejections, time to a ticket and order inversions; only the
+    no-lock system has duplicates and only the queue has zero rejections and
+    inversions. Bottom: line charts against 1 to 12 gateways; the queue
+    always sells 100 tickets with no duplicates while its wait falls from
+    about 120 s to 9 s; no-lock duplicates rise from 0 to about 37.}
+\end{figure}
+
+The sweeps confirm the result across conditions. With 1 to 12 gateways
+the queue always sold 100 of 100 seats with no duplicates, while its
+average wait fell from 121\,s to 8.6\,s; the product of wait and $N$ stays
+between about 103 and 121\,s, so the wait is roughly $110/N$ seconds and
+the number of gateways for a target wait can be read directly. Without a
+lock, duplicates grow with the number of gateways (0 with one gateway,
+37.1 with twelve), because more payments overlap. With payment failure
+rates up to 60\% the queue still sold every seat, while the lock-only
+system fell to 40.4 seats. For burst sizes from 200 to 1,600 users the
+queue sold all 100 seats (with 100 users only 84.6, because some
+payments fail and nobody is left to buy). In E7, for eight 216-berth
+trains with 466--1,106 modelled users, the queue sold all 216 berths in
+every case, while the lock-only system sold 120--131.
+
+The real-thread test (E0) supports the simulation: with 200 threads
+racing for 50 seats on one SQLite file, the check-then-write version
+produced 150--152 duplicate bookings per run (5 runs), and the atomic hold
+produced none, with exactly 50 confirmed bookings.
+
+\subsection{Performance}
+Measurements were taken on a laptop (AMD Ryzen~7 7735HS, Windows~11,
+Python 3.13) with the server running locally, using repeated HTTP
+requests from a client script. Station autocomplete took a median of
+3.0\,ms (95th percentile 4.6\,ms), train search 1.2\,ms, and a live state
+update for an 859-user sale 1.7\,ms, all well under the 50\,ms target. A
+full three-mode comparison of 300 users (\texttt{/api/race}) took 181\,ms,
+and a live six-point gateway sweep with 3 seeds took 1.1\,s. The
+real-thread test of 150 threads per mode took about 12.5\,s, dominated by
+SQLite file locking. The complete experiment suite runs in about
+two minutes. In the base case the queue kept the gateways 95\% busy, of
+which 77\% of the time went to payments that produced a ticket. We did
+not load-test the server with many concurrent clients, because the
+application serves one demonstration session.
+
+%% =====================================================================
+\section{Discussion and Limitations}
+\label{sec:discussion}
+The experiments support the main claim: holding the seat only when a user
+reaches a gateway, inside an atomic database operation, removes double
+booking, and putting a FIFO queue in front of the gateways removes
+rejected attempts and gives strict arrival order. The price is waiting,
+and the gateway sweep shows how adding gateways reduces it.
+Validation was useful: the audit and new tests exposed two defects in our
+first version of the queue (early ``sold out'' and an inflated share of
+users reaching a gateway), which we fixed before producing the final
+results.
+
+The main limitations are: (1) demand per seat is modelled, not measured,
+because the dataset has timetables only; real booking logs can be
+replayed with the \texttt{--trace} option. (2) Payments are simulated
+with fixed failure and timeout rates. (3) The system runs as one process
+with one database; a production system would need a shared, durable
+queue and a distributed or partitioned seat store. (4) Users never leave
+the queue, and retry behaviour in the baselines is a modelling choice.
+(5) Coach composition is synthetic.
+
+Future work includes queue abandonment and position-based time
+estimates, integration with a real payment sandbox, user accounts, running
+several server instances over a shared database such as PostgreSQL, and
+a CI pipeline that runs the tests and the quick experiment suite on every
+commit.
+
+%% =====================================================================
+\section{AI Tool Usage Declaration}
+\label{sec:ai-usage}
+We used Claude (Anthropic) as an assistant during the project, for
+writing code, debugging (including finding the two queue-mode defects
+described in Section~\ref{sec:methodology}), writing test and checking
+scripts, and drafting and formatting this report. All AI-assisted code and
+text was reviewed and edited by the team; the code was verified by
+running the test suite, the API and browser checks, and by regenerating
+every result in this report from the repository. We estimate that AI
+assistance accounts for about \aipercent{} of the project. \aiwhite
+
+%% =====================================================================
+\appendix
+
+\section{Source Code and Repository}
+The source code, data, experiment results and this report are available at
+\url{https://github.com/nikhilesh-git/train-ticket-booking-system}.
+
+\textbf{Folder structure:} \texttt{app/} (engine, catalogue, API, race test,
+frontend in \texttt{app/static/}), \texttt{sim/} (experiment runner),
+\texttt{tests/} (pytest suite), \texttt{scripts/} (dataset builder),
+\texttt{data/} (compressed timetable), \texttt{results/} (CSV, figures,
+JSON) and \texttt{report/} (this report).
+
+\textbf{Running:}
+\begin{verbatim}
+pip install -r requirements.txt
+uvicorn app.main:app --reload     # open http://localhost:8000
+pytest -q tests                   # 13 tests
+python -m sim.run_experiments     # regenerates results/ (about 2 min)
+\end{verbatim}
+
+\end{document}
+\endinput
